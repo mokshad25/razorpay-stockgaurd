@@ -12,9 +12,9 @@ const STEPS = [
 
 const STEP_DETAIL = [
   "The LLM agent reads current stock levels and vendor data, reasons about what is running low, and proposes a concrete reorder — SKU, vendor, and amount.",
-  "A separate, non-LLM policy engine runs deterministic checks: spend caps, the vendor allowlist, and purchase velocity limits. It returns allow or block, with a reason.",
-  "For allowed proposals, StockGuard creates a real order against the Razorpay API in test mode — the same call path a production integration would use.",
-  "Every proposal, decision, reason, and resulting order id is written to an append-only audit ledger, so each spend can be traced end to end.",
+  "A separate, non-LLM policy engine runs deterministic checks: spend caps, the vendor allowlist, and a daily order limit. It returns allow or block, with a reason. Allowed purchases that are close to a monthly cap, or that a second AI reviewer flags as unusual, wait for a person to approve them.",
+  "For approved purchases, StockGuard creates an order through the Razorpay Orders API in test mode, so no real money moves.",
+  "Each proposal is saved to the audit ledger with its decision, reason, and any order ID. Approving or rejecting a pending purchase updates its entry, so each spend can be traced from proposal to order.",
 ];
 
 const REDUCED_MOTION_QUERY = "(prefers-reduced-motion: reduce)";
@@ -55,14 +55,14 @@ const SAMPLE_ROWS: SampleRow[] = [
     sku: "SKU-1024",
     amount: "₹12,000",
     decision: "allowed",
-    reason: "Within vendor cap and 7-day velocity limit.",
+    reason: "Within vendor, spending, and daily order limits.",
     order: "order_PkT2mX9aBcD1eF",
   },
   {
     sku: "SKU-2210",
     amount: "₹26,500",
     decision: "blocked",
-    reason: "Order exceeds the ₹20,000 per-vendor spend cap.",
+    reason: "Exceeds the vendor’s ₹20,000 monthly cap.",
     order: null,
   },
   {
@@ -94,7 +94,7 @@ function LedgerPreviewCard() {
   return (
     <div className="flex flex-col gap-2">
       <span className="text-xs font-medium text-text-muted">
-        From the audit ledger
+        Example ledger entries
       </span>
       <div className="overflow-hidden rounded-lg border border-border bg-surface shadow-sm">
         <table className="min-w-full divide-y divide-border text-xs">
@@ -243,12 +243,12 @@ export default function Home() {
             Why the policy engine is deterministic
           </h2>
           <p className="text-sm leading-7 text-text-primary">
-            The agent decides what to buy. A separate, non-LLM, fully-tested
+            The agent decides what to buy. A separate, non-LLM, unit-tested
             policy engine decides whether the purchase is allowed. These are
             deliberately two different systems: the same model that proposes a
             spend must never be the thing that approves it. The policy engine is
             plain, deterministic code with a test suite covering caps, the vendor
-            allowlist, and velocity limits — given the same inputs it always
+            allowlist, and daily order limits — given the same inputs it always
             returns the same decision, and that decision can be reviewed line by
             line. Letting a model sign off on its own spending is bad design, and
             StockGuard does not do it.

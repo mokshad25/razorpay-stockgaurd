@@ -9,8 +9,6 @@ import type { PolicyDecision } from "./types";
  * could still go through. Allowlist and velocity denials carry a null
  * `suggestedAlternative` and are never retried. An already-approved decision
  * is never retry-eligible — there is nothing to retry.
- *
- * This is the extracted form of the inline check the Day 8 retry logic used.
  */
 export function isRetryEligible(decision: PolicyDecision): boolean {
   return !decision.allowed && decision.suggestedAlternative !== null;

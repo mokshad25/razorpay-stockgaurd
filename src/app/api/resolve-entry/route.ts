@@ -1,5 +1,7 @@
 import { NextResponse } from "next/server";
-import { getEntryById, updateEntry } from "@/lib/audit";
+import { mockPolicy } from "@/lib/agent/mock-policy";
+import { getEntryById, getHistory, updateEntry } from "@/lib/audit";
+import { evaluatePurchase } from "@/lib/policy";
 import { createOrder, RazorpayError } from "@/lib/razorpay";
 
 interface ResolveEntryBody {
@@ -20,8 +22,9 @@ function isResolveEntryBody(input: unknown): input is ResolveEntryBody {
  * Resolves a `pending_approval` audit entry left by the human-in-the-loop
  * approval tier or the reviewer agent.
  *
- * - "approve": creates the real Razorpay order via the existing wrapper,
- *   updates the entry to `allowed` with the order id attached.
+ * - "approve": re-checks the purchase against policy as of now, creates the
+ *   Razorpay order, then updates the entry to `allowed` with the order id
+ *   attached. If the re-check fails, responds 409 and leaves it pending.
  * - "reject": updates the entry to `blocked`, no order is created.
  */
 export async function POST(request: Request) {
@@ -59,7 +62,28 @@ export async function POST(request: Request) {
     return NextResponse.json({ entry: updated });
   }
 
-  // action === "approve"
+  // action === "approve". Limits may have been used up since this was proposed,
+  // and human approval must not override policy. The entry takes the approval
+  // time as its timestamp, so its spend counts in the period it is made.
+  const approvedAt = new Date().toISOString();
+  const decision = evaluatePurchase(
+    {
+      sku: entry.sku,
+      vendorId: entry.vendorId,
+      quantity: entry.quantity,
+      unitCostPaise: entry.amountPaise / entry.quantity,
+      timestamp: approvedAt,
+    },
+    mockPolicy,
+    getHistory({ excludeId: entry.id }),
+  );
+  if (!decision.allowed) {
+    return NextResponse.json(
+      { error: `Policy no longer allows this purchase: ${decision.reason}` },
+      { status: 409 },
+    );
+  }
+
   try {
     const order = await createOrder({
       amount: entry.amountPaise / 100,
@@ -71,7 +95,8 @@ export async function POST(request: Request) {
     const updated = updateEntry(entry.id, {
       decision: "allowed",
       razorpayOrderId: order.id,
-      agentReasoning: `[Approved by human] ${entry.agentReasoning}`,
+      agentReasoning: `[Approved by human; proposed ${entry.timestamp}] ${entry.agentReasoning}`,
+      timestamp: approvedAt,
     });
     return NextResponse.json({ entry: updated });
   } catch (err) {

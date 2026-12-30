@@ -1,72 +1,171 @@
+<div align="center">
+
 # StockGuard
 
-StockGuard is a governed AI reorder agent for merchant inventory. It's submitted under the Buildathon's Open Track deliberately, not as a forced fit to a named track — the project targets merchant-side procurement/spend governance, which is a different problem than the outward-facing commerce directions named in other tracks. An LLM agent proposes what to buy; a separate deterministic policy engine decides if it's allowed; every decision is logged to a permanent audit trail.
+**An AI agent that reorders inventory, with a policy engine that controls what it can spend.**
 
-## Architecture
+![Next.js](https://img.shields.io/badge/Next.js-16-black?logo=nextdotjs)
+![React](https://img.shields.io/badge/React-19-149ECA?logo=react&logoColor=white)
+![TypeScript](https://img.shields.io/badge/TypeScript-5-3178C6?logo=typescript&logoColor=white)
+![Tailwind CSS](https://img.shields.io/badge/Tailwind-4-06B6D4?logo=tailwindcss&logoColor=white)
+![SQLite](https://img.shields.io/badge/SQLite-003B57?logo=sqlite&logoColor=white)
+![Razorpay](https://img.shields.io/badge/Razorpay-test_mode-0C2451?logo=razorpay&logoColor=white)
+![License: MIT](https://img.shields.io/badge/License-MIT-green)
 
+[How it works](#how-it-works) · [Features](#features) · [Quick start](#quick-start) · [Design decisions](#design-decisions) · [Limitations](#limitations-and-next-steps)
+
+</div>
+
+![StockGuard dashboard showing allowed and blocked purchases with reasons and Razorpay order IDs](docs/images/dashboard.png)
+
+## The problem
+
+Merchants lose sales when stock runs out. Reordering by hand is easy to forget, and fully automated reordering can turn one bad signal into a large, unwanted purchase.
+
+StockGuard automates the reordering and limits the spending. An LLM agent proposes what to buy, and separate, deterministic code decides whether the purchase is allowed. **The model never approves its own spending.**
+
+StockGuard was built for a buildathon's Open Track. It runs on sample inventory and Razorpay test mode, so no real money moves.
+
+## How it works
+
+```mermaid
+flowchart TD
+    A[Inventory snapshot] --> B[AI agent proposes reorders]
+    B --> C{Policy engine}
+    C -->|Over a spending cap| D[Agent gets one chance<br/>to reduce the quantity]
+    D -->|Smaller quantity| C
+    D -->|Drops the item| X[Blocked]
+    C -->|Vendor or daily limit,<br/>or over a cap again| X
+    C -->|Allowed| F{Reaches 90%<br/>of a monthly cap?}
+    F -->|Yes| H[Human approves or rejects]
+    F -->|No| G{AI reviewer:<br/>looks unusual?}
+    G -->|Flagged| H
+    G -->|Looks normal| O[Razorpay test order]
+    H -->|Approve, if policy<br/>still allows it| O
+    H -->|Reject| X
+    O --> L[(Audit ledger)]
+    X --> L
 ```
-Agent proposes reorders
-  → Policy engine gates (allowlist, vendor cap, global cap, velocity)
-  → Near-limit or reviewer-flagged purchases route to human approval
-  → Approved purchases execute as real Razorpay test-mode orders
-  → Every outcome logged to the audit ledger
-```
 
-The policy engine (`src/lib/policy/engine.ts`) is deterministic, non-LLM code, on purpose. Letting a model approve its own spending is bad design — an agent that proposes a purchase should never also be the thing that decides whether it's allowed. So nothing except tested, deterministic logic has authority over money movement: the agent proposes, the engine gates, and only an allowed decision ever reaches order creation.
+The policy engine runs four checks in order and stops at the first failure:
 
-## Why Groq, not a single fixed provider
+| # | Check | Demo limit | If it fails |
+|---|---|---|---|
+| 1 | Vendor is on the allowlist | 3 approved vendors | Blocked |
+| 2 | Vendor's monthly cap | ₹30,000 to ₹50,000 per vendor | Blocked, with the largest quantity that would fit |
+| 3 | Global monthly cap | ₹1,50,000 | Blocked, with the largest quantity that would fit |
+| 4 | Daily order limit | 5 orders per day | Blocked |
 
-The project was originally scaffolded against Anthropic's API. Partway through the build, real API credit constraints forced a switch to a Groq-hosted open-weight model (`openai/gpt-oss-120b`). That constraint drove a genuine design improvement: the agent's tool-calling layer had to become provider-agnostic rather than tightly coupled to one vendor's API shape, since it now had to work against a different SDK and a different model's tool-calling behavior than the one it was originally built for.
+## Features
 
-## Setup
+- **AI reorder agent.** Reads stock levels and thresholds, then proposes a quantity and a reason for each low item through structured tool calls.
+- **Deterministic policy engine.** Pure, unit-tested TypeScript that returns the same decision for the same inputs, always with a readable reason.
+- **Human approval.** Proposals that reach 90% of a monthly cap wait for someone to approve or reject them on the dashboard. Policy is checked again on approval, so a person can't push spending over a limit.
+- **AI reviewer.** A second model call compares allowed proposals with past purchases and flags unusual ones for a human. It cannot approve anything or override a block.
+- **One bounded retry.** When a cap blocks a purchase, the agent can request a smaller quantity or drop the item. The smaller request goes through every check again, including human approval and the AI reviewer.
+- **Razorpay integration.** Allowed purchases create orders through the Razorpay Orders API. The client refuses any key that isn't a test key.
+- **Audit ledger.** Each decision is saved in SQLite with its reason, the agent's reasoning, and the order ID if there is one.
+
+## Quick start
+
+You need Node.js 22 or later, [Razorpay test API keys](https://dashboard.razorpay.com/app/keys), and a [Groq API key](https://console.groq.com/keys).
 
 ```bash
-git clone <repo-url>
-cd razorpay
+git clone https://github.com/mokshad25/razorpay-stockgaurd.git
+cd razorpay-stockgaurd
 npm install
 cp .env.local.example .env.local
 ```
 
-Fill in `.env.local` with:
+Set these values in `.env.local`:
 
-- `RAZORPAY_KEY_ID`
-- `RAZORPAY_KEY_SECRET`
-- `GROQ_API_KEY`
+| Variable | Value |
+|---|---|
+| `RAZORPAY_KEY_ID` | Test key ID, starting with `rzp_test_` |
+| `RAZORPAY_KEY_SECRET` | Test key secret |
+| `GROQ_API_KEY` | Groq API key |
 
-Then start the dev server:
+Then start the app:
 
 ```bash
 npm run dev
 ```
 
-## Running the demo
+### Try the demo
 
-Visit `/dashboard` and click **Run agent cycle**. Expect a mix of outcomes: some proposals allowed, with a link to the real Razorpay test-mode order that was created for them; others blocked, each with a specific reason (vendor not on the allowlist, a vendor or global monthly cap exceeded, or the daily order velocity limit hit). Click **Reset Demo Data** to clear the audit ledger back to its seeded baseline.
+1. Open [localhost:3000/dashboard](http://localhost:3000/dashboard).
+2. Click **Run agent cycle**. You should see a mix of allowed and blocked purchases, each with a reason.
+3. Click **Reset Demo Data** to return to the starting data.
 
-## Failure & governance handling
+Results vary between runs because the agent chooses the quantities. To see the approval step more reliably, temporarily lower `approvalThresholdRatio` in `src/lib/agent/mock-policy.ts`.
 
-### Bounded retry
+### Commands
 
-A proposal the policy engine denies purely because a spending cap (vendor or global monthly) was the binding constraint carries a computed maximum quantity that would still fit under the cap. Exactly one batched retry call is made for all such denials in a cycle: the agent can genuinely choose to retry at a reduced quantity, or decide a partial order isn't worthwhile and drop the SKU entirely. Denials from the allowlist or velocity checks carry no computable alternative and are never retried.
+| Command | Purpose |
+|---|---|
+| `npm run dev` | Start the development server |
+| `npm run build` | Create a production build |
+| `npm test` | Run the 32 Vitest tests |
+| `npm run lint` | Run ESLint |
+| `npm run reset-db` | Reset the audit ledger |
 
-### Human-in-the-loop approval
+The tests cover the policy checks, the approval and retry flows, validation of model output, and ledger seeding. The model and Razorpay are mocked, so no API keys are needed.
 
-A purchase the policy engine allows, but that would bring either the vendor's or the global monthly spend to **90% or more** of its cap, is routed to a pending-approval queue instead of executing automatically. It requires a manual Approve/Reject action on the dashboard before an order is placed.
+## Tech stack
 
-### Secondary reviewer
+| Area | Technology |
+|---|---|
+| App and API | Next.js 16 (App Router), React 19, TypeScript |
+| Styling | Tailwind CSS 4 |
+| AI | `openai/gpt-oss-120b` hosted on Groq, with tool calling |
+| Payments | Razorpay Orders API, test mode |
+| Storage | SQLite through `better-sqlite3` |
+| Testing | Vitest |
 
-A separate Groq call reviews proposals the policy engine has already allowed, flagging any that look unusual against recent purchase history for that SKU (an outlier quantity, or a vendor that doesn't match how the SKU is normally ordered). It can only add friction — surfacing a flag for a human to weigh — never approve or override a policy block. If the reviewer call itself fails, that fails open as "nothing flagged" rather than blocking the cycle.
+## Design decisions
 
-## Testing
+**Rules, not a model, control spending.** Limits need to be predictable and testable, so they live in plain code. The agent isn't told about budgets; it proposes what the inventory needs.
 
-```bash
-npm test
+**Purchases in one cycle see each other.** Proposals are checked one at a time, and each allowed one reserves its spend. Several small orders can't each pass and then exceed a cap together.
+
+**Pending purchases reserve their budget.** A purchase waiting for approval counts toward the caps and daily limit, so later cycles can't spend the same money.
+
+**Model output isn't trusted.** Prices come from the inventory, not the model. Unknown items and quantities that aren't positive whole numbers are skipped.
+
+**Failures are handled by how much they matter.**
+
+| Failure | Response |
+|---|---|
+| Reorder agent is unavailable | The API returns a clear 503 error |
+| AI reviewer is unavailable | The cycle continues without flags, because policy checks have already passed |
+| Razorpay order fails during a cycle | Recorded as blocked, its reserved spend is released, and the cycle continues |
+| Model returns malformed output | Bad entries are skipped and valid ones continue |
+
+## Project structure
+
+```text
+src/
+├── app/
+│   ├── page.tsx         Landing page
+│   ├── dashboard/       Audit ledger and approval controls
+│   └── api/             Run cycle, resolve approval, list entries, reset
+└── lib/
+    ├── agent/           Reorder agent, retry, reviewer, sample data
+    ├── policy/          Policy engine, approval and retry rules, tests
+    ├── razorpay/        Test-mode client and typed errors
+    └── audit/           SQLite ledger
+scripts/                 Command-line helpers
 ```
 
-Runs the Vitest suite — 15 tests across 4 files, covering the policy engine, the approval-tier gate, and retry eligibility.
+## Limitations and next steps
 
-The 90%-of-cap approval trigger is a live threshold that's hard to hit reliably on a single cold run against the seeded demo data. To force it for manual verification, temporarily lower `approvalThresholdRatio` in `src/lib/agent/mock-policy.ts`, then run a cycle.
+StockGuard is a working prototype, not a production system.
 
-## What's next
+- **Simultaneous requests:** nothing locks the ledger, so two cycles or approvals sent at the same moment could both place orders.
+- **No authentication:** anyone who can reach the app can run cycles, approve purchases, or reset the ledger.
+- **Payouts:** a Razorpay Order collects a payment. Paying vendors would need RazorpayX Payouts.
+- **Sample data:** inventory and policy are hardcoded. A real version would connect to an inventory system and support limits per category.
 
-The current build uses the Razorpay Orders API to represent an approved purchase, which approximates a merchant-to-vendor disbursement rather than modeling it correctly — an Order is a payment collection object, not a payout. The next real step is integrating RazorpayX Route/Payouts so an approved purchase actually models money moving from merchant to vendor. Beyond that: real payment capture on the created orders (currently they're created but not captured), and per-category policy tiers so caps and approval thresholds can vary by SKU category rather than applying uniformly.
+## License
+
+[MIT](LICENSE)

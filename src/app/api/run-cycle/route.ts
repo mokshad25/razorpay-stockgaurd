@@ -4,7 +4,6 @@ import {
   reviewProposals,
   runAgentCycle,
   runRetryCycle,
-  type AgentProposal,
   type ReviewFlag,
   type RetryEligibleDenial,
 } from "@/lib/agent";
@@ -50,8 +49,101 @@ export async function POST() {
 
 async function runCycle(): Promise<RunCycleResultItem[]> {
   const history: PurchaseRecord[] = getHistory();
-  const proposals = await runAgentCycle(mockInventory);
+  const results = await processProposals(await runAgentCycle(mockInventory), history);
 
+  // --- Second pass: bounded retry for cap-denied proposals --------------
+  //
+  // A proposal is retry-eligible only if the policy engine denied it AND
+  // returned a computed `suggestedAlternative` quantity — i.e. a spending
+  // cap was the binding constraint. Allowlist and velocity denials carry a
+  // null suggestedAlternative and are never retried.
+  const retryEligible = results.filter((item) => isRetryEligible(item.decision));
+
+  if (retryEligible.length > 0) {
+    const denials: RetryEligibleDenial[] = retryEligible.map((item) => ({
+      sku: item.proposal.sku,
+      requestedQuantity: item.proposal.quantity,
+      vendorId: item.proposal.vendorId,
+      unitCostPaise: item.proposal.unitCostPaise,
+      blockReason: item.decision.reason,
+      maxApprovedQuantity: item.decision.suggestedAlternative!.quantity,
+    }));
+
+    // Exactly one additional batched model call for the whole retry set.
+    const retryProposals = await runRetryCycle(denials);
+    const retryBySku = new Map(retryProposals.map((p) => [p.sku, p]));
+
+    const reducedProposals: ProposedPurchase[] = [];
+
+    for (const denial of denials) {
+      const timestamp = new Date().toISOString();
+      const retry = retryBySku.get(denial.sku);
+
+      // The model chose not to propose a reduced quantity for this SKU.
+      if (!retry) {
+        const agentReasoning =
+          "Agent chose not to propose a reduced quantity for this SKU after the original request was blocked.";
+        recordEntry({
+          timestamp,
+          sku: denial.sku,
+          quantity: denial.requestedQuantity,
+          vendorId: denial.vendorId,
+          amountPaise: denial.requestedQuantity * denial.unitCostPaise,
+          decision: "blocked",
+          reason: denial.blockReason,
+          razorpayOrderId: null,
+          agentReasoning,
+        });
+        results.push({
+          proposal: {
+            sku: denial.sku,
+            quantity: denial.requestedQuantity,
+            vendorId: denial.vendorId,
+            unitCostPaise: denial.unitCostPaise,
+            reasoning: agentReasoning,
+          },
+          decision: {
+            allowed: false,
+            reason: denial.blockReason,
+            suggestedAlternative: null,
+          },
+          razorpayOrderId: null,
+        });
+        continue;
+      }
+
+      // The model retried with a reduced quantity. Vendor and unit cost are
+      // carried over from the original proposal; only the quantity changes.
+      reducedProposals.push({
+        sku: denial.sku,
+        quantity: retry.quantity,
+        vendorId: denial.vendorId,
+        unitCostPaise: denial.unitCostPaise,
+        reasoning: `[Retry] ${retry.reasoning}`,
+      });
+    }
+
+    // Reduced purchases go through the same policy, approval, and reviewer
+    // steps as first-pass ones, against `history` as the primary pass left it.
+    results.push(...(await processProposals(reducedProposals, history)));
+  }
+
+  return results;
+}
+
+type ProposedPurchase = RunCycleResultItem["proposal"];
+
+/**
+ * Takes a batch of proposals through policy, human-approval routing, the
+ * reviewer, and order creation, recording every outcome in the ledger. Used
+ * for both first-pass and retried proposals so neither can skip a step.
+ *
+ * Appends the spend it commits or reserves to `history`.
+ */
+async function processProposals(
+  proposals: ProposedPurchase[],
+  history: PurchaseRecord[],
+): Promise<RunCycleResultItem[]> {
   const results: RunCycleResultItem[] = [];
 
   // A proposal the policy engine allowed, but that isn't routed to
@@ -60,7 +152,7 @@ async function runCycle(): Promise<RunCycleResultItem[]> {
   // `historyEntry` is the record already reserved in `history` (see below)
   // so it can be rolled back if order creation ends up failing.
   interface ReviewCandidate {
-    agentProposal: AgentProposal;
+    agentProposal: ProposedPurchase;
     purchaseProposal: PurchaseProposal;
     decision: PolicyDecision;
     timestamp: string;
@@ -245,160 +337,6 @@ async function runCycle(): Promise<RunCycleResultItem[]> {
       results.push({
         proposal: agentProposal,
         decision: candidate.decision,
-        razorpayOrderId,
-      });
-    }
-  }
-
-  // --- Second pass: bounded retry for cap-denied proposals --------------
-  //
-  // A proposal is retry-eligible only if the policy engine denied it AND
-  // returned a computed `suggestedAlternative` quantity — i.e. a spending
-  // cap was the binding constraint. Allowlist and velocity denials carry a
-  // null suggestedAlternative and are never retried.
-  const retryEligible = results.filter((item) => isRetryEligible(item.decision));
-
-  if (retryEligible.length > 0) {
-    const denials: RetryEligibleDenial[] = retryEligible.map((item) => ({
-      sku: item.proposal.sku,
-      requestedQuantity: item.proposal.quantity,
-      vendorId: item.proposal.vendorId,
-      unitCostPaise: item.proposal.unitCostPaise,
-      blockReason: item.decision.reason,
-      maxApprovedQuantity: item.decision.suggestedAlternative!.quantity,
-    }));
-
-    // Exactly one additional batched model call for the whole retry set.
-    const retryProposals = await runRetryCycle(denials);
-    const retryBySku = new Map(retryProposals.map((p) => [p.sku, p]));
-
-    for (const denial of denials) {
-      const timestamp = new Date().toISOString();
-      const retry = retryBySku.get(denial.sku);
-
-      // The model chose not to propose a reduced quantity for this SKU.
-      if (!retry) {
-        const agentReasoning =
-          "Agent chose not to propose a reduced quantity for this SKU after the original request was blocked.";
-        recordEntry({
-          timestamp,
-          sku: denial.sku,
-          quantity: denial.requestedQuantity,
-          vendorId: denial.vendorId,
-          amountPaise: denial.requestedQuantity * denial.unitCostPaise,
-          decision: "blocked",
-          reason: denial.blockReason,
-          razorpayOrderId: null,
-          agentReasoning,
-        });
-        results.push({
-          proposal: {
-            sku: denial.sku,
-            quantity: denial.requestedQuantity,
-            vendorId: denial.vendorId,
-            unitCostPaise: denial.unitCostPaise,
-            reasoning: agentReasoning,
-          },
-          decision: {
-            allowed: false,
-            reason: denial.blockReason,
-            suggestedAlternative: null,
-          },
-          razorpayOrderId: null,
-        });
-        continue;
-      }
-
-      // The model retried with a reduced quantity. Re-evaluate against
-      // `history` as it stands after the primary pass, so same-cycle spend
-      // is still accounted for. Vendor and unit cost are carried over from
-      // the original proposal; only the quantity changes.
-      const purchaseProposal: PurchaseProposal = {
-        sku: denial.sku,
-        vendorId: denial.vendorId,
-        quantity: retry.quantity,
-        unitCostPaise: denial.unitCostPaise,
-        timestamp,
-      };
-
-      const decision = evaluatePurchase(purchaseProposal, mockPolicy, history);
-      const totalPaise = purchaseProposal.quantity * purchaseProposal.unitCostPaise;
-      const agentReasoning = `[Retry] ${retry.reasoning}`;
-
-      let razorpayOrderId: string | null = null;
-
-      if (decision.allowed) {
-        try {
-          const order = await createOrder({
-            amount: totalPaise / 100,
-            currency: "INR",
-            vendorId: purchaseProposal.vendorId,
-            receipt: `agent-retry-${Date.now()}-${purchaseProposal.sku}`.slice(0, 40),
-          });
-          razorpayOrderId = order.id;
-        } catch (err) {
-          const message = err instanceof RazorpayError ? err.message : String(err);
-          recordEntry({
-            timestamp,
-            sku: purchaseProposal.sku,
-            quantity: purchaseProposal.quantity,
-            vendorId: purchaseProposal.vendorId,
-            amountPaise: totalPaise,
-            decision: "blocked",
-            reason: `Policy allowed, but Razorpay order creation failed: ${message}`,
-            razorpayOrderId: null,
-            agentReasoning,
-          });
-          results.push({
-            proposal: {
-              sku: purchaseProposal.sku,
-              quantity: purchaseProposal.quantity,
-              vendorId: purchaseProposal.vendorId,
-              unitCostPaise: purchaseProposal.unitCostPaise,
-              reasoning: agentReasoning,
-            },
-            decision: {
-              allowed: false,
-              reason: `Policy allowed, but Razorpay order creation failed: ${message}`,
-              suggestedAlternative: null,
-            },
-            razorpayOrderId: null,
-          });
-          continue;
-        }
-
-        history.push({
-          sku: purchaseProposal.sku,
-          vendorId: purchaseProposal.vendorId,
-          quantity: purchaseProposal.quantity,
-          unitCostPaise: purchaseProposal.unitCostPaise,
-          timestamp,
-          totalPaise,
-          allowed: true,
-        });
-      }
-
-      recordEntry({
-        timestamp,
-        sku: purchaseProposal.sku,
-        quantity: purchaseProposal.quantity,
-        vendorId: purchaseProposal.vendorId,
-        amountPaise: totalPaise,
-        decision: decision.allowed ? "allowed" : "blocked",
-        reason: decision.reason,
-        razorpayOrderId,
-        agentReasoning,
-      });
-
-      results.push({
-        proposal: {
-          sku: purchaseProposal.sku,
-          quantity: purchaseProposal.quantity,
-          vendorId: purchaseProposal.vendorId,
-          unitCostPaise: purchaseProposal.unitCostPaise,
-          reasoning: agentReasoning,
-        },
-        decision,
         razorpayOrderId,
       });
     }

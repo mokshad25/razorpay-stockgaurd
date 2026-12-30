@@ -100,27 +100,38 @@ export function getEntryById(id: number): AuditEntryRecord | undefined {
  */
 export function updateEntry(
   id: number,
-  updates: Pick<AuditEntry, "decision" | "razorpayOrderId" | "agentReasoning">,
+  updates: Pick<AuditEntry, "decision" | "razorpayOrderId" | "agentReasoning"> &
+    Partial<Pick<AuditEntry, "timestamp">>,
 ): AuditEntryRecord | undefined {
   getDb()
     .prepare(
       `UPDATE audit_entries
-       SET decision = @decision, razorpayOrderId = @razorpayOrderId, agentReasoning = @agentReasoning
+       SET decision = @decision, razorpayOrderId = @razorpayOrderId, agentReasoning = @agentReasoning,
+           timestamp = COALESCE(@timestamp, timestamp)
        WHERE id = @id`,
     )
-    .run({ id, ...updates });
+    .run({ timestamp: null, ...updates, id });
 
   return getEntryById(id);
 }
 
 /**
- * Reads all "allowed" ledger entries back out as `PurchaseRecord[]`, for
- * feeding into the policy engine's `evaluatePurchase`.
+ * Reads committed spend back out as `PurchaseRecord[]`, for feeding into the
+ * policy engine's `evaluatePurchase`. Pending approvals count as well as
+ * allowed purchases: they reserve their spend until a human resolves them, so
+ * later cycles can't use up the budget they are waiting on.
+ *
+ * Pass `excludeId` when re-checking a pending entry, so it isn't counted
+ * against itself.
  */
-export function getHistory(): PurchaseRecord[] {
+export function getHistory({ excludeId }: { excludeId?: number } = {}): PurchaseRecord[] {
   const rows = getDb()
-    .prepare(`SELECT * FROM audit_entries WHERE decision = 'allowed' ORDER BY id ASC`)
-    .all() as AuditEntryRecord[];
+    .prepare(
+      `SELECT * FROM audit_entries
+       WHERE decision IN ('allowed', 'pending_approval') AND id IS NOT ?
+       ORDER BY id ASC`,
+    )
+    .all(excludeId ?? null) as AuditEntryRecord[];
 
   return rows.map(
     (row): PurchaseRecord => ({

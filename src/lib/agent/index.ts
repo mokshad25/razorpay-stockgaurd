@@ -57,12 +57,11 @@ const proposeReordersTool: Groq.Chat.Completions.ChatCompletionTool = {
             type: "object",
             properties: {
               sku: { type: "string" },
-              quantity: { type: "number" },
+              quantity: { type: "integer" },
               vendorId: { type: "string" },
-              unitCostPaise: { type: "number" },
               reasoning: { type: "string" },
             },
-            required: ["sku", "quantity", "vendorId", "unitCostPaise", "reasoning"],
+            required: ["sku", "quantity", "vendorId", "reasoning"],
           },
         },
       },
@@ -75,8 +74,12 @@ interface RawProposal {
   sku: string;
   quantity: number;
   vendorId: string;
-  unitCostPaise: number;
   reasoning: string;
+}
+
+/** Quantities come from the model, so only positive whole numbers are usable. */
+function isValidQuantity(quantity: unknown): quantity is number {
+  return Number.isSafeInteger(quantity) && (quantity as number) > 0;
 }
 
 function isRawProposal(input: unknown): input is RawProposal {
@@ -84,9 +87,8 @@ function isRawProposal(input: unknown): input is RawProposal {
   const p = input as Record<string, unknown>;
   return (
     typeof p.sku === "string" &&
-    typeof p.quantity === "number" &&
+    isValidQuantity(p.quantity) &&
     typeof p.vendorId === "string" &&
-    typeof p.unitCostPaise === "number" &&
     typeof p.reasoning === "string"
   );
 }
@@ -166,6 +168,10 @@ function collectProposalEntries(
  * Runs one reorder-planning cycle: sends the current inventory to the
  * model, collects the single `proposeReorders` tool call it makes, and
  * returns each proposal alongside the policy engine's decision on it.
+ *
+ * Unit prices are looked up from `inventory`, never taken from the model:
+ * every spending check depends on them. Proposals for SKUs that aren't in
+ * the inventory have no trusted price and are skipped.
  */
 export async function runAgentCycle(inventory: InventoryItem[]): Promise<AgentProposal[]> {
   const groq = new Groq({ apiKey: process.env.GROQ_API_KEY });
@@ -182,20 +188,32 @@ export async function runAgentCycle(inventory: InventoryItem[]): Promise<AgentPr
     },
   ]);
 
-  const rawProposals: RawProposal[] = [];
+  const unitCostBySku = new Map(inventory.map((item) => [item.sku, item.unitCostPaise]));
+  const pricedProposals: (RawProposal & { unitCostPaise: number })[] = [];
   for (const candidate of collectProposalEntries(response)) {
-    if (isRawProposal(candidate)) {
-      rawProposals.push(candidate);
-    } else {
+    if (!isRawProposal(candidate)) {
       console.warn(
         `[agent] Skipping a malformed proposal entry: ${JSON.stringify(candidate)}`,
       );
+      continue;
     }
+    const unitCostPaise = unitCostBySku.get(candidate.sku);
+    if (unitCostPaise === undefined) {
+      console.warn(`[agent] Skipping a proposal for unknown SKU "${candidate.sku}"`);
+      continue;
+    }
+    pricedProposals.push({
+      sku: candidate.sku,
+      quantity: candidate.quantity,
+      vendorId: candidate.vendorId,
+      reasoning: candidate.reasoning,
+      unitCostPaise,
+    });
   }
 
   const timestamp = new Date().toISOString();
 
-  return rawProposals.map((raw): AgentProposal => {
+  return pricedProposals.map((raw): AgentProposal => {
     const proposal: PurchaseProposal = {
       sku: raw.sku,
       vendorId: raw.vendorId,
@@ -237,7 +255,7 @@ function isRetryProposal(input: unknown): input is RetryProposal {
   const p = input as Record<string, unknown>;
   return (
     typeof p.sku === "string" &&
-    typeof p.quantity === "number" &&
+    isValidQuantity(p.quantity) &&
     typeof p.reasoning === "string"
   );
 }
@@ -305,9 +323,8 @@ export async function runRetryCycle(
       continue;
     }
     // Only SKUs from the retry-eligible set; ignore anything else the
-    // model invents. Zero/negative quantities count as "not retried".
+    // model invents.
     if (!eligibleSkus.has(candidate.sku)) continue;
-    if (candidate.quantity <= 0) continue;
     if (retries.some((r) => r.sku === candidate.sku)) continue;
     retries.push({
       sku: candidate.sku,
