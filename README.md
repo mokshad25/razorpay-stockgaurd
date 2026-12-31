@@ -71,8 +71,8 @@ The policy engine runs four checks in order and stops at the first failure:
 You need Node.js 22 or later, [Razorpay test API keys](https://dashboard.razorpay.com/app/keys), and a [Groq API key](https://console.groq.com/keys).
 
 ```bash
-git clone https://github.com/mokshad25/razorpay-stockgaurd.git
-cd razorpay-stockgaurd
+git clone https://github.com/mokshad25/razorpay-stockguard.git
+cd razorpay-stockguard
 npm install
 cp .env.local.example .env.local
 ```
